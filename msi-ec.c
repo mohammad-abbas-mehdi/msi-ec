@@ -16,6 +16,8 @@
  * This driver also registers available led class devices for
  * mute, micmute and keyboard_backlight leds
  *
+ * This driver also registers a hwmon device reporting the measured fan speed
+ *
  * This driver might not work on other laptops produced by MSI. Also, and until
  * future enhancements, no DMI data are used to identify your compatibility
  *
@@ -27,6 +29,7 @@
 
 #include <acpi/battery.h>
 #include <linux/acpi.h>
+#include <linux/hwmon.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -784,6 +787,7 @@ static const char *ALLOWED_FW_G1_10[] __initconst = {
 	"16P5EMS1.1", // GE63 Raider 8RE
 	"1782EMS1.1", // GT72 6QE Dominator Pro
 	"1799EMS1.1", // GP72 7REX Leopard Pro
+	"16J9EMS1.1", // GV62 7RD, GP62 7RD Leopard, GL62M 7REX, GP62M 7RDX Leopard
 	NULL
 };
 
@@ -828,10 +832,12 @@ static struct msi_ec_conf CONF_G1_10 __initdata = {
 	.cpu = {
 		.rt_temp_address      = 0x68,
 		.rt_fan_speed_address = 0x71,
+		.rt_fan_tach_address  = 0xcc,
 	},
 	.gpu = {
 		.rt_temp_address      = 0x80,
 		.rt_fan_speed_address = 0x89,
+		.rt_fan_tach_address  = 0xca,
 	},
 	.leds = {
 		.micmute_led_address = MSI_EC_ADDR_UNSUPP,
@@ -2480,6 +2486,75 @@ static struct attribute *msi_gpu_attrs[] = {
 };
 
 // ============================================================ //
+// Hwmon (fan speed)
+// ============================================================ //
+
+/*
+ * The EC stores the fan rotation period, RPM = 480000 / period.
+ * Same encoding as in msi-wmi-platform, which handles WMI2 devices.
+ */
+#define MSI_EC_FAN_TACH_DIVIDEND 480000
+
+static const char * const msi_hwmon_fan_labels[] = { "cpu_fan", "gpu_fan" };
+
+static int msi_hwmon_fan_address(int channel)
+{
+	return channel == 0 ? conf.cpu.rt_fan_tach_address :
+			      conf.gpu.rt_fan_tach_address;
+}
+
+static umode_t msi_hwmon_is_visible(const void *data,
+				    enum hwmon_sensor_types type,
+				    u32 attr, int channel)
+{
+	return msi_hwmon_fan_address(channel) ? 0444 : 0;
+}
+
+static int msi_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+			  u32 attr, int channel, long *val)
+{
+	u8 rdata[2];
+	int result;
+
+	result = ec_read_seq(msi_hwmon_fan_address(channel), rdata, 2);
+	if (result < 0)
+		return result;
+
+	int period = (rdata[0] << 8) | rdata[1];
+
+	// 0 - the fan is stopped
+	*val = period ? MSI_EC_FAN_TACH_DIVIDEND / period : 0;
+
+	return 0;
+}
+
+static int msi_hwmon_read_string(struct device *dev,
+				 enum hwmon_sensor_types type,
+				 u32 attr, int channel, const char **str)
+{
+	*str = msi_hwmon_fan_labels[channel];
+	return 0;
+}
+
+static const struct hwmon_ops msi_hwmon_ops = {
+	.is_visible = msi_hwmon_is_visible,
+	.read = msi_hwmon_read,
+	.read_string = msi_hwmon_read_string,
+};
+
+static const struct hwmon_channel_info * const msi_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(fan,
+			   HWMON_F_INPUT | HWMON_F_LABEL,
+			   HWMON_F_INPUT | HWMON_F_LABEL),
+	NULL
+};
+
+static const struct hwmon_chip_info msi_hwmon_chip_info = {
+	.ops = &msi_hwmon_ops,
+	.info = msi_hwmon_info,
+};
+
+// ============================================================ //
 // Sysfs platform device attributes (debug)
 // ============================================================ //
 
@@ -2907,6 +2982,18 @@ static int __init msi_ec_init(void)
 	if (conf.kbd_bl.bl_state_address != MSI_EC_ADDR_UNSUPP)
 		led_classdev_register(&msi_platform_device->dev,
 				      &msiacpi_led_kbdlight);
+
+	// register hwmon, released together with the platform device
+	if (conf.cpu.rt_fan_tach_address || conf.gpu.rt_fan_tach_address) {
+		struct device *dev = &msi_platform_device->dev;
+		struct device *hwmon_dev;
+
+		hwmon_dev = devm_hwmon_device_register_with_info(dev, "msi_ec", NULL,
+								 &msi_hwmon_chip_info,
+								 NULL);
+		if (IS_ERR(hwmon_dev))
+			pr_warn("Failed to register hwmon: %ld\n", PTR_ERR(hwmon_dev));
+	}
 
 	return 0;
 }
